@@ -13,6 +13,7 @@ import (
 )
 
 func main() {
+	js.Global().Set("moshCreate", js.FuncOf(moshCreate))
 	js.Global().Set("moshConnect", js.FuncOf(moshConnect))
 	select {} // keep alive
 }
@@ -50,6 +51,7 @@ func moshConnect(this js.Value, args []js.Value) interface{} {
 type session struct {
 	client  *mosh.Client
 	conn    *wtConn
+	packets *mosh.PacketConn
 	tracker *stateTracker
 	mu      sync.Mutex
 	closed  bool
@@ -94,7 +96,13 @@ func newSession(url, key string, cols, rows int) (*session, error) {
 func (s *session) jsObject() js.Value {
 	obj := js.Global().Get("Object").New()
 
-	obj.Set("send", js.FuncOf(func(this js.Value, args []js.Value) interface{} {
+	var funcs []js.Func
+	bind := func(fn func(js.Value, []js.Value) interface{}) js.Func {
+		f := js.FuncOf(fn)
+		funcs = append(funcs, f)
+		return f
+	}
+	obj.Set("send", bind(func(this js.Value, args []js.Value) interface{} {
 		if len(args) < 1 {
 			return nil
 		}
@@ -102,6 +110,10 @@ func (s *session) jsObject() js.Value {
 		s.client.Send(data)
 		s.client.Tick()
 
+		// The host may explicitly suppress prediction while echo is disabled.
+		if len(args) > 1 && args[1].Type() == js.TypeBoolean && !args[1].Bool() {
+			data = []byte{0}
+		}
 		// Feed input to predictor — returns immediate overlay output.
 		if out := s.tracker.keystroke(data); len(out) > 0 {
 			return string(out)
@@ -109,12 +121,11 @@ func (s *session) jsObject() js.Value {
 		return js.Null()
 	}))
 
-	obj.Set("resize", js.FuncOf(func(this js.Value, args []js.Value) interface{} {
-		if len(args) < 2 {
-			return nil
+	obj.Set("resize", bind(func(this js.Value, args []js.Value) interface{} {
+		cols, rows, ok := dimensions(args)
+		if !ok {
+			return false
 		}
-		cols := args[0].Int()
-		rows := args[1].Int()
 		s.client.Resize(uint16(cols), uint16(rows))
 		s.tracker.resize(cols, rows)
 		s.client.Tick()
@@ -122,13 +133,13 @@ func (s *session) jsObject() js.Value {
 	}))
 
 	// tick() — flush pending keystrokes + keepalive/retransmit.
-	obj.Set("tick", js.FuncOf(func(this js.Value, args []js.Value) interface{} {
+	obj.Set("tick", bind(func(this js.Value, args []js.Value) interface{} {
 		s.client.Tick()
 		return nil
 	}))
 
 	// poll() — returns pre-diffed ANSI output from the state tracker.
-	obj.Set("poll", js.FuncOf(func(this js.Value, args []js.Value) interface{} {
+	obj.Set("poll", bind(func(this js.Value, args []js.Value) interface{} {
 		out := s.tracker.poll()
 		if out == nil {
 			return js.Null()
@@ -136,28 +147,35 @@ func (s *session) jsObject() js.Value {
 		return string(out)
 	}))
 
-	// reconnect() — swap WebTransport connection using session token.
-	obj.Set("reconnect", js.FuncOf(func(this js.Value, args []js.Value) interface{} {
-		handler := js.FuncOf(func(this js.Value, pargs []js.Value) interface{} {
-			resolve := pargs[0]
-			rejectFn := pargs[1]
-			go func() {
-				if err := s.conn.Reconnect(); err != nil {
-					rejectFn.Invoke(err.Error())
-					return
-				}
-				resolve.Invoke(true)
-			}()
-			return nil
-		})
-		return js.Global().Get("Promise").New(handler)
-	}))
+	if s.packets != nil {
+		obj.Set("receive", bind(s.receive))
+	} else {
+		// reconnect() — swap WebTransport connection using session token.
+		obj.Set("reconnect", bind(func(this js.Value, args []js.Value) interface{} {
+			handler := js.FuncOf(func(this js.Value, pargs []js.Value) interface{} {
+				resolve := pargs[0]
+				rejectFn := pargs[1]
+				go func() {
+					if err := s.conn.Reconnect(); err != nil {
+						rejectFn.Invoke(err.Error())
+						return
+					}
+					resolve.Invoke(true)
+				}()
+				return nil
+			})
+			return js.Global().Get("Promise").New(handler)
+		}))
 
-	obj.Set("close", js.FuncOf(func(this js.Value, args []js.Value) interface{} {
+	}
+	obj.Set("close", bind(func(this js.Value, args []js.Value) interface{} {
 		s.mu.Lock()
 		s.closed = true
 		s.mu.Unlock()
 		s.client.Close()
+		for _, f := range funcs {
+			f.Release()
+		}
 		return nil
 	}))
 

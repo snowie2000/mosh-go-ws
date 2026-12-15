@@ -24,9 +24,9 @@ type stateTracker struct {
 	cols, rows  int
 
 	// Received states: stateNum → framebuffer snapshot.
-	states       map[uint64]*mosh.Framebuffer
-	latestState  uint64
-	displayedFB  *mosh.Framebuffer
+	states      map[uint64]*mosh.Framebuffer
+	latestState uint64
+	displayedFB *mosh.Framebuffer
 
 	// Prediction engine for local echo.
 	predictor *mosh.Predictor
@@ -147,6 +147,14 @@ func (st *stateTracker) applyDiff(diff []byte, oldNum, newNum, throwawayNum uint
 func (st *stateTracker) poll() []byte {
 	st.mu.Lock()
 	defer st.mu.Unlock()
+	// When a command produces no output there may be no incoming diff
+	// to retire stale predictions. Restore the authoritative screen here.
+	if st.predictor.Active() {
+		st.predictor.ExpireStale(time.Now())
+		if !st.predictor.Active() {
+			st.restoreDisplay()
+		}
+	}
 	if len(st.output) == 0 {
 		return nil
 	}
@@ -155,13 +163,26 @@ func (st *stateTracker) poll() []byte {
 	return out
 }
 
+// restoreDisplay runs under st.mu, after cancellation or timeout.
+func (st *stateTracker) restoreDisplay() {
+	if fb := st.states[st.latestState]; fb != nil {
+		st.output = append(st.output, fb.Diff(st.displayedFB)...)
+		st.displayedFB = fb
+		st.predictor.SetCursor(fb.CurX, fb.CurY)
+	}
+}
+
 // keystroke feeds user input to the predictor and returns any prediction
 // overlay output that should be displayed immediately.
 func (st *stateTracker) keystroke(data []byte) []byte {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 
+	wasActive := st.predictor.Active()
 	st.predictor.Keystroke(data)
+	if wasActive && !st.predictor.Active() {
+		st.restoreDisplay()
+	}
 
 	if !st.predictor.Active() || st.displayedFB == nil {
 		return nil
@@ -185,6 +206,11 @@ func (st *stateTracker) keystroke(data []byte) []byte {
 	ansi := displayFB.Diff(overlaid)
 	if len(ansi) > 0 {
 		st.displayedFB = displayFB
+	}
+	// Deliver any queued server diff before the speculative update.
+	if len(st.output) > 0 {
+		ansi = append(st.output, ansi...)
+		st.output = nil
 	}
 	return ansi
 }
@@ -212,6 +238,8 @@ func (st *stateTracker) resize(cols, rows int) {
 	// Must create a new emulator for new dimensions.
 	st.shadow = vt.NewEmulator(cols, rows)
 	st.shadowState = 0
+	st.latestState = 0
+	st.output = nil
 	st.states = make(map[uint64]*mosh.Framebuffer)
 	st.displayedFB = nil
 	st.predictor.Reset()
@@ -222,4 +250,3 @@ func (st *stateTracker) resetShadow() {
 	st.shadow.Resize(st.cols, st.rows)
 	st.shadow.Write([]byte("\033[H\033[2J\033[m"))
 }
-

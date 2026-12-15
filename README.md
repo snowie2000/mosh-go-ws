@@ -1,3 +1,7 @@
+# mosh-go-ws
+
+Start with [WebSocket integration](WEBSOCKET.md) for the UDP-free server, browser helper, and runnable echo demo. The original project notes follow.
+
 # mosh-go
 
 Pure Go mosh. Client and server. No C dependencies, no CGO.

@@ -15,8 +15,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/unixshells/vt-go"
 	"github.com/creack/pty"
+	"github.com/unixshells/vt-go"
 )
 
 const (
@@ -31,16 +31,19 @@ const (
 	defaultRows = 24
 )
 
-// Server is a native mosh server. It listens on UDP, runs a shell in a PTY,
+// Server accepts UDP or connected datagrams, runs a shell or external terminal,
 // bridges data through the SSP transport, and diffs terminal framebuffers
 // to produce HostMessage updates for the client.
 type Server struct {
-	key  []byte
-	ocb  *OCB
-	port int
-	conn *net.UDPConn
-	ptmx *os.File
-	cmd  *exec.Cmd
+	key      []byte
+	ocb      *OCB
+	port     int
+	conn     Conn
+	udp      *net.UDPConn // only for the native listener
+	stopOnce sync.Once
+	stopErr  error
+	ptmx     *os.File
+	cmd      *exec.Cmd
 
 	shell string
 	cols  int
@@ -101,6 +104,7 @@ func NewServer(shell string, portLow, portHigh int) (*Server, error) {
 		ocb:       ocb,
 		port:      port,
 		conn:      conn,
+		udp:       conn,
 		shell:     shell,
 		cols:      defaultCols,
 		rows:      defaultRows,
@@ -108,6 +112,26 @@ func NewServer(shell string, portLow, portHigh int) (*Server, error) {
 		started:   make(chan struct{}),
 		done:      make(chan struct{}),
 	}, nil
+}
+
+// NewServerConn takes ownership of an already connected, message-oriented
+// transport on success. No listener is opened. Use a fresh key per session.
+// ServeRW owns the supplied terminal and closes it on disconnect.
+func NewServerConn(conn Conn, key []byte) (*Server, error) {
+	if conn == nil {
+		return nil, fmt.Errorf("mosh: nil connection")
+	}
+	key = append([]byte(nil), key...)
+	ocb, err := NewOCB(key)
+	if err != nil {
+		return nil, err
+	}
+	shell := os.Getenv("SHELL")
+	if shell == "" {
+		shell = "/bin/sh"
+	}
+	return &Server{conn: conn, key: key, ocb: ocb, shell: shell, cols: defaultCols, rows: defaultRows,
+		transport: NewTransport(ocb, true), started: make(chan struct{}), done: make(chan struct{})}, nil
 }
 
 // Port returns the UDP port the server is listening on.
@@ -144,6 +168,11 @@ func (s *Server) Serve() error {
 		return fmt.Errorf("pty: %w", err)
 	}
 	close(s.started)
+	select {
+	case <-s.done:
+		s.Close()
+	default:
+	}
 
 	pty.Setsize(s.ptmx, &pty.Winsize{
 		Rows: uint16(s.rows),
@@ -167,11 +196,11 @@ func (s *Server) Serve() error {
 		s.readPTY(ptyOutput)
 	}()
 
-	// UDP receiver: decrypts datagrams, feeds to transport.
+	// Packet receiver: decrypts datagrams, feeds to transport.
 	userInput := make(chan UserInstruction, 64)
 	go func() {
 		defer wg.Done()
-		s.recvUDP(userInput)
+		s.recvPackets(userInput)
 	}()
 
 	// Main loop: process input, diff framebuffer, send via transport.
@@ -180,8 +209,19 @@ func (s *Server) Serve() error {
 		s.mainLoop(ptyOutput, userInput)
 	}()
 
-	err = s.cmd.Wait()
-	close(s.done)
+	// A failed transport must also stop a shell blocked on terminal input.
+	waited := make(chan error, 1)
+	go func() { waited <- s.cmd.Wait() }()
+	select {
+	case err = <-waited:
+	case <-s.done:
+		s.cmd.Process.Kill()
+		err = <-waited
+		if s.stopErr != nil {
+			err = s.stopErr
+		}
+	}
+	s.stop(nil)
 	s.ptmx.Close()
 	s.conn.Close()
 	wg.Wait()
@@ -218,7 +258,7 @@ func (s *Server) ServeRW(rw io.ReadWriteCloser, resize func(cols, rows uint16)) 
 	userInput := make(chan UserInstruction, 64)
 	go func() {
 		defer wg.Done()
-		s.recvUDP(userInput)
+		s.recvPackets(userInput)
 	}()
 
 	go func() {
@@ -230,7 +270,7 @@ func (s *Server) ServeRW(rw io.ReadWriteCloser, resize func(cols, rows uint16)) 
 	rw.Close()
 	s.conn.Close()
 	wg.Wait()
-	return nil
+	return s.stopErr
 }
 
 func (s *Server) readIO(r io.Reader, out chan<- []byte) {
@@ -247,11 +287,10 @@ func (s *Server) readIO(r io.Reader, out chan<- []byte) {
 			}
 		}
 		if err != nil {
-			select {
-			case <-s.done:
-			default:
-				close(s.done)
+			if err == io.EOF {
+				err = nil
 			}
+			s.stop(err)
 			return
 		}
 	}
@@ -265,14 +304,14 @@ func (s *Server) mainLoopRW(rw io.Writer, resize func(cols, rows uint16), ioOutp
 		s.mu.Lock()
 		addr := s.clientAddr
 		s.mu.Unlock()
-		if addr != nil {
+		if s.udp == nil || addr != nil {
 			break
 		}
 		select {
 		case <-s.done:
 			return
 		case <-deadline:
-			close(s.done)
+			s.stop(nil)
 			return
 		case <-time.After(100 * time.Millisecond):
 		}
@@ -297,9 +336,20 @@ func (s *Server) mainLoopRW(rw io.Writer, resize func(cols, rows uint16), ioOutp
 
 		case ui := <-userInput:
 			if len(ui.Keys) > 0 {
-				rw.Write(ui.Keys)
+				n, err := rw.Write(ui.Keys)
+				if n != len(ui.Keys) && err == nil {
+					err = io.ErrShortWrite
+				}
+				if err != nil {
+					s.stop(err)
+					return
+				}
 			}
 			if ui.Width > 0 && ui.Height > 0 {
+				if s.udp == nil && (ui.Width > 4096 || ui.Height > 4096 || int64(ui.Width)*int64(ui.Height) > 262144) {
+					s.stop(fmt.Errorf("mosh: invalid terminal size"))
+					return
+				}
 				s.mu.Lock()
 				s.cols = int(ui.Width)
 				s.rows = int(ui.Height)
@@ -336,26 +386,21 @@ func (s *Server) mainLoopRW(rw io.Writer, resize func(cols, rows uint16), ioOutp
 	}
 }
 
-// Close shuts down the server.
-func (s *Server) Close() {
-	// If Serve() was never called, just close the socket.
-	select {
-	case <-s.done:
-		return
-	case <-s.started:
-		// PTY is running — kill it.
-	default:
-		// Serve() never called. Close socket and unblock any future Serve().
-		s.conn.Close()
-		return
-	}
+func (s *Server) stop(err error) {
+	s.stopOnce.Do(func() { s.stopErr = err; close(s.done) })
+}
 
-	if s.cmd.Process != nil {
-		s.cmd.Process.Kill()
-	}
+// Close stops a running server and unblocks ServeRW.
+func (s *Server) Close() {
+	s.stop(nil)
 	s.conn.Close()
-	if s.ptmx != nil {
-		s.ptmx.Close()
+	select {
+	case <-s.started:
+
+		if s.ptmx != nil {
+			s.ptmx.Close()
+		}
+	default:
 	}
 }
 
@@ -370,14 +415,14 @@ func (s *Server) mainLoop(ptyOutput <-chan []byte, userInput <-chan UserInstruct
 		s.mu.Lock()
 		addr := s.clientAddr
 		s.mu.Unlock()
-		if addr != nil {
+		if s.udp == nil || addr != nil {
 			break
 		}
 		select {
 		case <-s.done:
 			return
 		case <-deadline:
-			close(s.done)
+			s.stop(nil)
 			return
 		case <-time.After(100 * time.Millisecond):
 		}
@@ -405,6 +450,10 @@ func (s *Server) mainLoop(ptyOutput <-chan []byte, userInput <-chan UserInstruct
 				s.ptmx.Write(ui.Keys)
 			}
 			if ui.Width > 0 && ui.Height > 0 {
+				if s.udp == nil && (ui.Width > 4096 || ui.Height > 4096 || int64(ui.Width)*int64(ui.Height) > 262144) {
+					s.stop(fmt.Errorf("mosh: invalid terminal size"))
+					return
+				}
 				s.mu.Lock()
 				s.cols = int(ui.Width)
 				s.rows = int(ui.Height)
@@ -470,8 +519,8 @@ func (s *Server) readPTY(out chan<- []byte) {
 	}
 }
 
-// recvUDP reads encrypted datagrams, decrypts via transport, parses UserMessage.
-func (s *Server) recvUDP(out chan<- UserInstruction) {
+// recvPackets reads encrypted datagrams, decrypts via transport, parses UserMessage.
+func (s *Server) recvPackets(out chan<- UserInstruction) {
 	buf := make([]byte, maxPayload+64)
 
 	for {
@@ -481,15 +530,27 @@ func (s *Server) recvUDP(out chan<- UserInstruction) {
 		default:
 		}
 
-		s.conn.SetReadDeadline(time.Now().Add(1 * time.Second))
-		n, addr, err := s.conn.ReadFromUDP(buf)
+		if err := s.conn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+			s.stop(err)
+			return
+		}
+		var n int
+		var addr *net.UDPAddr
+		var err error
+		if s.udp != nil {
+			n, addr, err = s.udp.ReadFromUDP(buf)
+		} else {
+			n, err = s.conn.Read(buf)
+		}
 		if err != nil {
 			if os.IsTimeout(err) {
 				if time.Since(s.transport.LastRecv()) > defaultNetworkTimeout {
+					s.stop(err)
 					return
 				}
 				continue
 			}
+			s.stop(err)
 			return
 		}
 		if n < minDatagram {
@@ -530,11 +591,22 @@ func (s *Server) sendDatagrams(datagrams [][]byte) {
 	s.mu.Lock()
 	addr := s.clientAddr
 	s.mu.Unlock()
-	if addr == nil {
+	if s.udp != nil && addr == nil {
 		return
 	}
 	for _, dg := range datagrams {
-		s.conn.WriteToUDP(dg, addr)
+		if s.udp != nil {
+			s.udp.WriteToUDP(dg, addr)
+		} else {
+			n, err := s.conn.Write(dg)
+			if err == nil && n != len(dg) {
+				err = io.ErrShortWrite
+			}
+			if err != nil {
+				s.stop(err)
+				return
+			}
+		}
 	}
 }
 
@@ -577,7 +649,7 @@ func (s *Server) WriteTo(w io.Writer) (int64, error) {
 func (s *Server) sendToClient(payload []byte) {
 	s.mu.Lock()
 	addr := s.clientAddr
-	if addr == nil {
+	if s.udp != nil && addr == nil {
 		s.mu.Unlock()
 		return
 	}
@@ -610,5 +682,5 @@ func (s *Server) sendToClient(payload []byte) {
 	copy(wire[:8], dirSeqBytes[:])
 	copy(wire[8:], tagAndCT)
 
-	s.conn.WriteToUDP(wire, addr)
+	s.sendDatagrams([][]byte{wire})
 }
