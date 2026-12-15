@@ -1,4 +1,4 @@
-module github.com/unixshells/mosh-go
+module github.com/snowie2000/mosh-go-ws
 
 go 1.26.0
 
